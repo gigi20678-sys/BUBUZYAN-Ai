@@ -10,6 +10,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()  # Для FLUX.1 через Hugging Face
 
 GEMINI_MODELS = [
     m.strip()
@@ -73,6 +74,20 @@ async def send_telegram_message(chat_id: int, text: str) -> None:
             print(f"[TG] sendMessage error: {e}")
 
 
+async def send_telegram_photo(chat_id: int, photo_bytes: bytes, caption: str = "") -> bool:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    files = {"photo": ("image.jpg", photo_bytes, "image/jpeg")}
+    data = {"chat_id": chat_id, "caption": caption[:1024]}
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http:
+            resp = await http.post(url, data=data, files=files)
+            print(f"[TG] sendPhoto status={resp.status_code} chat_id={chat_id}")
+            return resp.status_code == 200
+    except Exception as e:
+        print(f"[TG] sendPhoto error: {e}")
+        return False
+
+
 async def answer_inline_query(
     inline_query_id: str, title: str, message_text: str, description: str = ""
 ) -> None:
@@ -117,6 +132,46 @@ async def download_telegram_photo(file_id: str) -> tuple[bytes, str] | None:
     except Exception as e:
         print(f"[TG] download photo error: {e}")
     return None
+
+
+async def generate_image_hf(prompt: str) -> bytes | None:
+    if not HF_TOKEN:
+        return None
+    url = "https://api-inference.huggingface.co/models/black-forest-labs/FLUX.1-schnell"
+    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+    try:
+        async with httpx.AsyncClient(timeout=40.0) as http:
+            resp = await http.post(url, headers=headers, json={"inputs": prompt})
+            if resp.status_code == 200 and resp.content:
+                print("[IMAGE] Generated via Hugging Face FLUX")
+                return resp.content
+            print(f"[IMAGE] HF status={resp.status_code} response_len={len(resp.content or b'')}")
+    except Exception as e:
+        print(f"[IMAGE] HF error: {e}")
+    return None
+
+
+async def generate_image_pollinations(prompt: str) -> bytes | None:
+    # Запасной бесплатный генератор без ключей
+    import urllib.parse
+    encoded_prompt = urllib.parse.quote(prompt)
+    url = f"https://image.pollinations.ai/p/{encoded_prompt}?width=1024&height=1024&model=flux&nologo=true"
+    try:
+        async with httpx.AsyncClient(timeout=35.0) as http:
+            resp = await http.get(url)
+            if resp.status_code == 200 and resp.content:
+                print("[IMAGE] Generated via Pollinations FLUX")
+                return resp.content
+    except Exception as e:
+        print(f"[IMAGE] Pollinations error: {e}")
+    return None
+
+
+async def generate_image(prompt: str) -> bytes | None:
+    img_bytes = await generate_image_hf(prompt)
+    if img_bytes:
+        return img_bytes
+    return await generate_image_pollinations(prompt)
 
 
 async def ask_gemini(
@@ -301,6 +356,17 @@ async def telegram_webhook(request: Request):
             )
             return {"ok": True}
 
+        # Если в инлайне просят картинку
+        if query_text.lower().startswith(("/imagine ", "/img ", "нарисуй ", "картинка ")):
+            clean_prompt = query_text.split(" ", 1)[1].strip() if " " in query_text else query_text
+            await answer_inline_query(
+                query_id,
+                title="Генерация картинок доступна в чате с ботом",
+                message_text=f"Чтобы сгенерировать картинку, напиши в личные сообщения боту: /imagine {clean_prompt}",
+                description="В инлайн-режиме картинки не отправляются.",
+            )
+            return {"ok": True}
+
         reply = await ask_any_ai(query_text)
         await answer_inline_query(
             query_id,
@@ -320,6 +386,7 @@ async def telegram_webhook(request: Request):
     caption = message.get("caption")
     print(f"[WEBHOOK] chat_id={chat_id} has_photo={bool(photos)} text={(text or caption)!r}")
 
+    # Обработка фото
     if photos:
         asyncio.create_task(send_chat_action(chat_id, "typing"))
         best_photo = photos[-1]
@@ -334,18 +401,47 @@ async def telegram_webhook(request: Request):
         return {"ok": True}
 
     if not text:
-        await send_telegram_message(chat_id, "Пока понимаю только текст и фотографии.")
+        await send_telegram_message(chat_id, "Пока понимаю только текст, фотографии и команду /imagine.")
+        return {"ok": True}
+
+    # Команды генерации картинок: /imagine, /img или просто "нарисуй ..."
+    is_img_cmd = text.startswith(("/imagine", "/img", "нарисуй", "Нарисуй"))
+    if is_img_cmd:
+        parts = text.split(" ", 1)
+        if len(parts) < 2 or not parts[1].strip():
+            await send_telegram_message(
+                chat_id, "🐒 Напиши, что именно нарисовать. Например: `/imagine обезьяна в космосе кушает банан`"
+            )
+            return {"ok": True}
+        
+        prompt = parts[1].strip()
+        asyncio.create_task(send_chat_action(chat_id, "upload_photo"))
+        await send_telegram_message(chat_id, f"🐒 Рисую по твоему запросу: *{prompt}*... Подожди секунд 5-10.")
+        
+        img_bytes = await generate_image(prompt)
+        if img_bytes:
+            success = await send_telegram_photo(chat_id, img_bytes, caption=f"🐒 Вот твоя картинка по запросу: {prompt}")
+            if not success:
+                await send_telegram_message(chat_id, "🐒 Картинку создал, но Telegram отказался её принимать. Попробуй ещё раз.")
+        else:
+            await send_telegram_message(chat_id, "🐒 Обезьяны на сервере рисования устали, не удалось сгенерировать. Попробуй через минутку.")
         return {"ok": True}
 
     if text == "/start":
         await send_telegram_message(
             chat_id,
-            "Привет! Я твой личный ИИ-помощник. Отправь текст, фото или напиши @юзернейм и вопрос в любом чате.",
+            "Привет! Я твой личный ИИ-помощник с обезьяньим вайбом 🐒\n\n"
+            "Что я умею:\n"
+            "• Отвечать на любые вопросы (с поиском в Google)\n"
+            "• Распознавать и описывать фото\n"
+            "• Рисовать картинки: напиши `/imagine <твой запрос>` или `/img ...`\n"
+            "• Работать в любом чате: просто напиши `@юзернейм вопрос`",
         )
         return {"ok": True}
 
+    # Обычный текст
     asyncio.create_task(send_chat_action(chat_id, "typing"))
     reply = await ask_any_ai(text)
     await send_telegram_message(chat_id, reply)
     return {"ok": True}
-    
+        

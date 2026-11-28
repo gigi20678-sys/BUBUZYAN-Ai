@@ -35,7 +35,7 @@ GROQ_VISION_MODEL = os.environ.get(
 
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
-    "Ты быстрый, живой и лаконичный ИИ-помощник в Telegram. Отвечай по делу и коротко, если не просят подробно.",
+    "Ты быстрый, живой и лаконичный ИИ-помощник в Telegram. Отвечай по делу и коротко, если не просят подробно. Если нужна актуальная информация — опирайся на результаты поиска и не выдумывай факты.",
 )
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -132,10 +132,11 @@ async def ask_gemini(
                     config={
                         "system_instruction": SYSTEM_PROMPT,
                         "max_output_tokens": 900,
+                        "tools": [{"google_search": {}}],
                     },
                 )
                 if response.text and response.text.strip():
-                    print(f"[AI] Answered by Gemini model={model}")
+                    print(f"[AI] Answered by Gemini model={model} (with Google Search)")
                     return response.text.strip()
             except Exception as e:
                 print(f"[AI] Gemini {model} attempt {attempt + 1} error: {e}")
@@ -183,144 +184,4 @@ async def ask_groq_vision(prompt: str, image_bytes: bytes, mime_type: str) -> st
                 data = resp.json()
                 choices = data.get("choices") or []
                 if choices:
-                    content = (choices[0].get("message") or {}).get("content")
-                    if content and content.strip():
-                        print(f"[AI] Answered by Groq Vision model={GROQ_VISION_MODEL}")
-                        return content.strip()
-            else:
-                print(f"[AI] Groq Vision status={resp.status_code}")
-    except Exception as e:
-        print(f"[AI] Groq Vision error: {e}")
-    return None
-
-
-async def ask_groq_text(prompt: str) -> str | None:
-    if not GROQ_API_KEY:
-        return None
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    async with httpx.AsyncClient(timeout=15.0) as http:
-        for model in GROQ_MODELS:
-            payload = {
-                "model": model,
-                "max_tokens": 900,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-            }
-            try:
-                resp = await http.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices") or []
-                    if choices:
-                        content = (choices[0].get("message") or {}).get("content")
-                        if content and content.strip():
-                            print(f"[AI] Answered by Groq model={model}")
-                            return content.strip()
-                else:
-                    print(f"[AI] Groq {model} status={resp.status_code}")
-            except Exception as e:
-                print(f"[AI] Groq {model} error: {e}")
-    return None
-
-
-async def ask_any_ai(
-    prompt: str, image_bytes: bytes | None = None, mime_type: str = "image/jpeg"
-) -> str:
-    reply = await ask_gemini(prompt, image_bytes=image_bytes, mime_type=mime_type)
-    if reply:
-        return reply
-
-    if image_bytes:
-        reply = await ask_groq_vision(prompt, image_bytes, mime_type)
-        if reply:
-            return reply
-        return "Не удалось распознать фото — модели с поддержкой картинок сейчас перегружены. Попробуй ещё раз через пару секунд."
-
-    reply = await ask_groq_text(prompt)
-    if reply:
-        return reply
-
-    return "Сейчас Gemini и Groq перегружены или не ответили. Попробуй ещё раз через пару секунд."
-
-
-@app.get("/")
-async def healthcheck():
-    return {"status": "ok"}
-
-
-@app.post("/webhook")
-async def telegram_webhook(request: Request):
-    data = await request.json()
-
-    inline_query = data.get("inline_query")
-    if inline_query:
-        query_id = inline_query["id"]
-        query_text = (inline_query.get("query") or "").strip()
-        print(f"[INLINE] query={query_text!r}")
-
-        if len(query_text) < 2:
-            await answer_inline_query(
-                query_id,
-                title="Введи вопрос после @юзернейма",
-                message_text="Напиши запрос после имени бота в строке ввода.",
-                description="Например: @bot придумай шутку",
-            )
-            return {"ok": True}
-
-        reply = await ask_any_ai(query_text)
-        await answer_inline_query(
-            query_id,
-            title="Ответ ИИ готов — нажми, чтобы отправить",
-            message_text=f"Вопрос: {query_text}\n\n{reply}",
-            description=reply[:120].replace("\n", " "),
-        )
-        return {"ok": True}
-
-    message = data.get("message") or data.get("edited_message")
-    if not message:
-        return {"ok": True}
-
-    chat_id = message["chat"]["id"]
-    text = message.get("text")
-    photos = message.get("photo")
-    caption = message.get("caption")
-    print(f"[WEBHOOK] chat_id={chat_id} has_photo={bool(photos)} text={(text or caption)!r}")
-
-    if photos:
-        asyncio.create_task(send_chat_action(chat_id, "typing"))
-        best_photo = photos[-1]
-        downloaded = await download_telegram_photo(best_photo["file_id"])
-        if not downloaded:
-            await send_telegram_message(chat_id, "Не получилось скачать фото из Telegram, попробуй отправить ещё раз.")
-            return {"ok": True}
-        image_bytes, mime_type = downloaded
-        prompt = caption.strip() if caption and caption.strip() else "Опиши подробно, что изображено на этом фото."
-        reply = await ask_any_ai(prompt, image_bytes=image_bytes, mime_type=mime_type)
-        await send_telegram_message(chat_id, reply)
-        return {"ok": True}
-
-    if not text:
-        await send_telegram_message(chat_id, "Пока понимаю только текст и фотографии.")
-        return {"ok": True}
-
-    if text == "/start":
-        await send_telegram_message(
-            chat_id,
-            "Привет! Я твой личный ИИ-помощник. Отправь текст, фото или напиши @юзернейм и вопрос в любом чате.",
-        )
-        return {"ok": True}
-
-    asyncio.create_task(send_chat_action(chat_id, "typing"))
-    reply = await ask_any_ai(text)
-    await send_telegram_message(chat_id, reply)
-    return {"ok": True}
-                                
+                    content

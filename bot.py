@@ -5,6 +5,7 @@ from google import genai
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+MODEL_NAME = os.environ.get("MODEL_NAME", "gemini-3.8-flash")
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "Ты полезный, живой и лаконичный ИИ-помощник в Telegram. Отвечай по делу и дружелюбно.",
@@ -16,7 +17,6 @@ app = FastAPI()
 
 async def send_telegram_message(chat_id: int, text: str) -> None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    # Telegram не любит сообщения длиннее ~4096 символов
     for i in range(0, len(text), 4000):
         chunk = text[i : i + 4000]
         async with httpx.AsyncClient(timeout=30.0) as http:
@@ -51,7 +51,7 @@ async def telegram_webhook(request: Request):
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=MODEL_NAME,
             contents=text,
             config={"system_instruction": SYSTEM_PROMPT},
         )
@@ -61,4 +61,4 @@ async def telegram_webhook(request: Request):
 
     await send_telegram_message(chat_id, reply)
     return {"ok": True}
-  
+    

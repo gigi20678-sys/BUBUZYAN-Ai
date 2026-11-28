@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import os
+import urllib.parse
 import httpx
 from fastapi import FastAPI, Request
 from google import genai
@@ -10,11 +11,6 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
-HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
-HF_IMAGE_MODEL = os.environ.get(
-    "HF_IMAGE_MODEL",
-    "black-forest-labs/FLUX.1-schnell",
-).strip()
 
 GEMINI_MODELS = [
     m.strip()
@@ -83,7 +79,7 @@ async def send_telegram_photo(chat_id: int, photo_bytes: bytes, caption: str = "
     files = {"photo": ("image.jpg", photo_bytes, "image/jpeg")}
     data = {"chat_id": chat_id, "caption": caption[:1024]}
     try:
-        async with httpx.AsyncClient(timeout=30.0) as http:
+        async with httpx.AsyncClient(timeout=35.0) as http:
             resp = await http.post(url, data=data, files=files)
             print(f"[TG] sendPhoto status={resp.status_code} chat_id={chat_id}")
             return resp.status_code == 200
@@ -138,21 +134,19 @@ async def download_telegram_photo(file_id: str) -> tuple[bytes, str] | None:
     return None
 
 
-async def generate_image_hf(prompt: str) -> bytes | None:
-    if not HF_TOKEN or not HF_IMAGE_MODEL:
-        return None
-    url = f"https://router.huggingface.co/hf-inference/models/{HF_IMAGE_MODEL}"
-    headers = {"Authorization": f"Bearer {HF_TOKEN}"}
+async def generate_image_pollinations(prompt: str) -> bytes | None:
+    encoded_prompt = urllib.parse.quote(prompt)
+    url = f"https://image.pollinations.ai/p/{encoded_prompt}?width=1024&height=1024&model=flux&nologo=true"
     try:
-        async with httpx.AsyncClient(timeout=45.0) as http:
-            resp = await http.post(url, headers=headers, json={"inputs": prompt})
+        async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as http:
+            resp = await http.get(url)
             content_type = (resp.headers.get("content-type") or "").lower()
-            if resp.status_code == 200 and resp.content and "application/json" not in content_type:
-                print(f"[IMAGE] Generated via Hugging Face model={HF_IMAGE_MODEL}")
+            if resp.status_code == 200 and resp.content and "image" in content_type:
+                print("[IMAGE] Generated via Pollinations FLUX")
                 return resp.content
-            print(f"[IMAGE] HF status={resp.status_code} body={resp.text[:250]}")
+            print(f"[IMAGE] Pollinations status={resp.status_code} content_type={content_type}")
     except Exception as e:
-        print(f"[IMAGE] HF error: {e}")
+        print(f"[IMAGE] Pollinations error: {e}")
     return None
 
 
@@ -397,7 +391,7 @@ async def telegram_webhook(request: Request):
         asyncio.create_task(send_chat_action(chat_id, "upload_photo"))
         await send_telegram_message(chat_id, f"🐒 Рисую по запросу: {prompt} — подожди пару секунд.")
 
-        img_bytes = await generate_image_hf(prompt)
+        img_bytes = await generate_image_pollinations(prompt)
         if img_bytes:
             success = await send_telegram_photo(chat_id, img_bytes, caption=f"🐒 {prompt}")
             if not success:
@@ -405,7 +399,7 @@ async def telegram_webhook(request: Request):
         else:
             await send_telegram_message(
                 chat_id,
-                "🐒 Не вышло нарисовать через Hugging Face — проверь HF_TOKEN на Render, доступ к модели и квоту в аккаунте.",
+                "🐒 Не вышло нарисовать картинку сейчас — сервис генерации временно затупил. Попробуй через пару секунд.",
             )
         return {"ok": True}
 

@@ -9,6 +9,7 @@ from google.genai import types
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
 
 GEMINI_MODELS = [
     m.strip()
@@ -33,9 +34,18 @@ GROQ_VISION_MODEL = os.environ.get(
     "meta-llama/llama-4-scout-17b-16e-instruct",
 ).strip()
 
+MISTRAL_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "MISTRAL_MODELS",
+        "mistral-small-2603,mistral-small-latest",
+    ).split(",")
+    if m.strip()
+]
+
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
-    "Ты быстрый, живой и лаконичный ИИ-помощник в Telegram. Отвечай по делу и коротко, если не просят подробно. Если нужна актуальная информация — опирайся на поиск и не выдумывай факты.",
+    "Ты живой, быстрый и неформальный ИИ-помощник в Telegram. Отвечай по делу и коротко, если не просят подробно. Обязательно добавляй в сообщения эмодзи обезьян (🐒, 🐵, 🙈, 🙉, 🙊, 🦍) для вайба. Если нужна актуальная информация — опирайся на поиск и не выдумывай факты.",
 )
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -195,15 +205,17 @@ async def ask_groq_vision(prompt: str, image_bytes: bytes, mime_type: str) -> st
     return None
 
 
-async def ask_groq_text(prompt: str) -> str | None:
-    if not GROQ_API_KEY:
+async def ask_openai_chat(
+    name: str, url: str, api_key: str, models: list[str], prompt: str
+) -> str | None:
+    if not api_key or not models:
         return None
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=15.0) as http:
-        for model in GROQ_MODELS:
+    async with httpx.AsyncClient(timeout=20.0) as http:
+        for model in models:
             payload = {
                 "model": model,
                 "max_tokens": 900,
@@ -213,23 +225,19 @@ async def ask_groq_text(prompt: str) -> str | None:
                 ],
             }
             try:
-                resp = await http.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
+                resp = await http.post(url, headers=headers, json=payload)
                 if resp.status_code == 200:
                     data = resp.json()
                     choices = data.get("choices") or []
                     if choices:
                         content = (choices[0].get("message") or {}).get("content")
                         if content and content.strip():
-                            print(f"[AI] Answered by Groq model={model}")
+                            print(f"[AI] Answered by {name} model={model}")
                             return content.strip()
                 else:
-                    print(f"[AI] Groq {model} status={resp.status_code}")
+                    print(f"[AI] {name} {model} status={resp.status_code}")
             except Exception as e:
-                print(f"[AI] Groq {model} error: {e}")
+                print(f"[AI] {name} {model} error: {e}")
     return None
 
 
@@ -246,11 +254,27 @@ async def ask_any_ai(
             return reply
         return "Не удалось распознать фото — модели с поддержкой картинок сейчас перегружены. Попробуй ещё раз через пару секунд."
 
-    reply = await ask_groq_text(prompt)
+    reply = await ask_openai_chat(
+        name="Groq",
+        url="https://api.groq.com/openai/v1/chat/completions",
+        api_key=GROQ_API_KEY,
+        models=GROQ_MODELS,
+        prompt=prompt,
+    )
     if reply:
         return reply
 
-    return "Сейчас Gemini и Groq перегружены или не ответили. Попробуй ещё раз через пару секунд."
+    reply = await ask_openai_chat(
+        name="Mistral",
+        url="https://api.mistral.ai/v1/chat/completions",
+        api_key=MISTRAL_API_KEY,
+        models=MISTRAL_MODELS,
+        prompt=prompt,
+    )
+    if reply:
+        return reply
+
+    return "Сейчас все подключённые провайдеры перегружены или не ответили. Попробуй ещё раз через пару секунд."
 
 
 @app.get("/")
@@ -324,3 +348,4 @@ async def telegram_webhook(request: Request):
     reply = await ask_any_ai(text)
     await send_telegram_message(chat_id, reply)
     return {"ok": True}
+    

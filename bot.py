@@ -7,7 +7,7 @@ from google import genai
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 MODEL_NAME = os.environ.get("MODEL_NAME", "gemini-3.8-flash")
-FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "gemini-2.5-flash-lite")
+FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "gemini-3.5-flash-lite")
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "Ты полезный, живой и лаконичный ИИ-помощник в Telegram. Отвечай по делу и дружелюбно.",
@@ -74,11 +74,11 @@ async def telegram_webhook(request: Request):
     if text == "/start":
         await send_telegram_message(
             chat_id,
-            "Привет! Я твой личный ИИ-помощник. Напиши любой вопрос или задачу.",
+            "Привет! Я твой личный ИИ-помощник. Напиши любой вопрос или задачу и я попытаюсь найти ответ.",
         )
         return {"ok": True}
 
     reply = await ask_gemini(text)
     await send_telegram_message(chat_id, reply)
     return {"ok": True}
-        
+                

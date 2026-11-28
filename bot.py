@@ -5,15 +5,43 @@ from fastapi import FastAPI, Request
 from google import genai
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-MODEL_NAME = os.environ.get("MODEL_NAME", "gemini-3.8-flash")
-FALLBACK_MODEL = os.environ.get("FALLBACK_MODEL", "gemini-3.5-flash-lite")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GEMINI_MODELS",
+        "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-2.5-flash,gemini-2.0-flash",
+    ).split(",")
+    if m.strip()
+]
+
+GROQ_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GROQ_MODELS",
+        "llama-3.3-70b-versatile,llama-3.1-8b-instant",
+    ).split(",")
+    if m.strip()
+]
+
+OPENROUTER_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "OPENROUTER_MODELS",
+        "openrouter/free,meta-llama/llama-3.3-70b-instruct:free,google/gemma-3-27b-it:free",
+    ).split(",")
+    if m.strip()
+]
+
 SYSTEM_PROMPT = os.environ.get(
     "SYSTEM_PROMPT",
     "Ты полезный, живой и лаконичный ИИ-помощник в Telegram. Отвечай по делу и дружелюбно.",
 )
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 app = FastAPI()
 
 
@@ -25,31 +53,95 @@ async def send_telegram_message(chat_id: int, text: str) -> None:
             await http.post(url, json={"chat_id": chat_id, "text": chunk})
 
 
-async def ask_gemini(prompt: str) -> str:
-    models_to_try = [MODEL_NAME]
-    if FALLBACK_MODEL and FALLBACK_MODEL not in models_to_try:
-        models_to_try.append(FALLBACK_MODEL)
-
-    last_error = None
-    for model in models_to_try:
+async def ask_gemini(prompt: str) -> str | None:
+    if not gemini_client:
+        return None
+    for model in GEMINI_MODELS:
         for attempt in range(2):
             try:
-                response = client.models.generate_content(
+                response = gemini_client.models.generate_content(
                     model=model,
                     contents=prompt,
                     config={"system_instruction": SYSTEM_PROMPT},
                 )
-                if response.text:
-                    return response.text
+                if response.text and response.text.strip():
+                    return response.text.strip()
             except Exception as e:
-                last_error = e
-                err_str = str(e)
-                if "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str:
-                    await asyncio.sleep(1.5 * (attempt + 1))
+                err = str(e)
+                if "503" in err or "UNAVAILABLE" in err or "429" in err:
+                    await asyncio.sleep(1.0 * (attempt + 1))
                     continue
                 break
+    return None
 
-    return f"Серверы модели сейчас перегружены, попробуй ещё раз через пару секунд. ({last_error})"
+
+async def ask_openai_compatible(
+    url: str, api_key: str, models: list[str], prompt: str, extra_headers: dict | None = None
+) -> str | None:
+    if not api_key:
+        return None
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    async with httpx.AsyncClient(timeout=35.0) as http:
+        for model in models:
+            payload = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            for attempt in range(2):
+                try:
+                    resp = await http.post(url, headers=headers, json=payload)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        choices = data.get("choices") or []
+                        if choices:
+                            content = (choices[0].get("message") or {}).get("content")
+                            if content and content.strip():
+                                return content.strip()
+                    elif resp.status_code in (429, 500, 502, 503, 504):
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                        continue
+                    else:
+                        break
+                except Exception:
+                    await asyncio.sleep(1.0)
+                    continue
+    return None
+
+
+async def ask_any_ai(prompt: str) -> str:
+    reply = await ask_gemini(prompt)
+    if reply:
+        return reply
+
+    reply = await ask_openai_compatible(
+        url="https://api.groq.com/openai/v1/chat/completions",
+        api_key=GROQ_API_KEY,
+        models=GROQ_MODELS,
+        prompt=prompt,
+    )
+    if reply:
+        return reply
+
+    reply = await ask_openai_compatible(
+        url="https://openrouter.ai/api/v1/chat/completions",
+        api_key=OPENROUTER_API_KEY,
+        models=OPENROUTER_MODELS,
+        prompt=prompt,
+        extra_headers={"X-Title": "Telegram AI Bot"},
+    )
+    if reply:
+        return reply
+
+    return "Сейчас все подключённые модели перегружены или не ответили. Попробуй ещё раз через пару секунд."
 
 
 @app.get("/")
@@ -74,11 +166,11 @@ async def telegram_webhook(request: Request):
     if text == "/start":
         await send_telegram_message(
             chat_id,
-            "Привет! Я твой личный ИИ-помощник. Напиши любой вопрос или задачу и я попытаюсь найти ответ.",
+            "Привет! Я твой личный ИИ-помощник. Напиши любой вопрос или задачу.",
         )
         return {"ok": True}
 
-    reply = await ask_gemini(text)
+    reply = await ask_any_ai(text)
     await send_telegram_message(chat_id, reply)
     return {"ok": True}
-                
+        

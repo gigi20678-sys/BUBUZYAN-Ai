@@ -11,6 +11,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "").strip()
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
 
 GEMINI_MODELS = [
     m.strip()
@@ -40,6 +41,15 @@ MISTRAL_MODELS = [
     for m in os.environ.get(
         "MISTRAL_MODELS",
         "mistral-small-2603,mistral-small-latest",
+    ).split(",")
+    if m.strip()
+]
+
+GITHUB_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "GITHUB_MODELS",
+        "openai/gpt-4o-mini,meta/Llama-3.3-70B-Instruct",
     ).split(",")
     if m.strip()
 ]
@@ -154,6 +164,7 @@ async def ask_gemini(
     prompt: str, image_bytes: bytes | None = None, mime_type: str = "image/jpeg"
 ) -> str | None:
     if not gemini_client:
+        print("[AI] Gemini skipped: no GEMINI_API_KEY")
         return None
 
     contents: list | str = prompt
@@ -163,34 +174,31 @@ async def ask_gemini(
             prompt,
         ]
 
-    for idx, model in enumerate(GEMINI_MODELS):
-        attempts = 2 if idx == 0 else 1
-        for attempt in range(attempts):
-            try:
-                response = gemini_client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config={
-                        "system_instruction": SYSTEM_PROMPT,
-                        "max_output_tokens": 900,
-                        "tools": [{"google_search": {}}],
-                    },
-                )
-                if response.text and response.text.strip():
-                    print(f"[AI] Answered by Gemini model={model} (with Google Search)")
-                    return response.text.strip()
-            except Exception as e:
-                print(f"[AI] Gemini {model} attempt {attempt + 1} error: {e}")
-                err = str(e)
-                if ("503" in err or "UNAVAILABLE" in err or "429" in err) and attempt + 1 < attempts:
-                    await asyncio.sleep(0.4)
-                    continue
-                break
+    for model in GEMINI_MODELS:
+        try:
+            response = gemini_client.models.generate_content(
+                model=model,
+                contents=contents,
+                config={
+                    "system_instruction": SYSTEM_PROMPT,
+                    "max_output_tokens": 900,
+                    "tools": [{"google_search": {}}],
+                },
+            )
+            if response.text and response.text.strip():
+                print(f"[AI] Answered by Gemini model={model} (with Google Search)")
+                return response.text.strip()
+        except Exception as e:
+            print(f"[AI] Gemini {model} error: {str(e)[:250]}")
+            err = str(e)
+            if "503" in err or "UNAVAILABLE" in err:
+                await asyncio.sleep(0.3)
     return None
 
 
 async def ask_groq_vision(prompt: str, image_bytes: bytes, mime_type: str) -> str | None:
     if not GROQ_API_KEY or not GROQ_VISION_MODEL:
+        print("[AI] Groq Vision skipped: missing key or model")
         return None
     b64 = base64.b64encode(image_bytes).decode("utf-8")
     headers = {
@@ -230,7 +238,7 @@ async def ask_groq_vision(prompt: str, image_bytes: bytes, mime_type: str) -> st
                         print(f"[AI] Answered by Groq Vision model={GROQ_VISION_MODEL}")
                         return content.strip()
             else:
-                print(f"[AI] Groq Vision status={resp.status_code}")
+                print(f"[AI] Groq Vision status={resp.status_code} body={resp.text[:200]}")
     except Exception as e:
         print(f"[AI] Groq Vision error: {e}")
     return None
@@ -239,7 +247,11 @@ async def ask_groq_vision(prompt: str, image_bytes: bytes, mime_type: str) -> st
 async def ask_openai_chat(
     name: str, url: str, api_key: str, models: list[str], prompt: str
 ) -> str | None:
-    if not api_key or not models:
+    if not api_key:
+        print(f"[AI] {name} skipped: no API key")
+        return None
+    if not models:
+        print(f"[AI] {name} skipped: no models")
         return None
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -266,7 +278,7 @@ async def ask_openai_chat(
                             print(f"[AI] Answered by {name} model={model}")
                             return content.strip()
                 else:
-                    print(f"[AI] {name} {model} status={resp.status_code}")
+                    print(f"[AI] {name} {model} status={resp.status_code} body={resp.text[:200]}")
             except Exception as e:
                 print(f"[AI] {name} {model} error: {e}")
     return None
@@ -283,7 +295,7 @@ async def ask_any_ai(
         reply = await ask_groq_vision(prompt, image_bytes, mime_type)
         if reply:
             return reply
-        return "Не удалось распознать фото — модели с поддержкой картинок сейчас перегружены. Попробуй ещё раз через пару секунд."
+        return "🙈 Не удалось распознать фото — модели с поддержкой картинок сейчас перегружены. Попробуй ещё раз через пару секунд."
 
     reply = await ask_openai_chat(
         name="Groq",
@@ -305,7 +317,17 @@ async def ask_any_ai(
     if reply:
         return reply
 
-    return "Сейчас все подключённые провайдеры перегружены или не ответили. Попробуй ещё раз через пару секунд."
+    reply = await ask_openai_chat(
+        name="GitHub",
+        url="https://models.github.ai/inference/chat/completions",
+        api_key=GITHUB_TOKEN,
+        models=GITHUB_MODELS,
+        prompt=prompt,
+    )
+    if reply:
+        return reply
+
+    return "🙈 Сейчас все подключённые провайдеры перегружены или не ответили. Попробуй ещё раз через пару секунд."
 
 
 @app.get("/")

@@ -49,8 +49,12 @@ async def send_telegram_message(chat_id: int, text: str) -> None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     for i in range(0, len(text), 4000):
         chunk = text[i : i + 4000]
-        async with httpx.AsyncClient(timeout=30.0) as http:
-            await http.post(url, json={"chat_id": chat_id, "text": chunk})
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as http:
+                resp = await http.post(url, json={"chat_id": chat_id, "text": chunk})
+                print(f"[TG] sendMessage status={resp.status_code} chat_id={chat_id}")
+        except Exception as e:
+            print(f"[TG] sendMessage error: {e}")
 
 
 async def ask_gemini(prompt: str) -> str | None:
@@ -65,8 +69,10 @@ async def ask_gemini(prompt: str) -> str | None:
                     config={"system_instruction": SYSTEM_PROMPT},
                 )
                 if response.text and response.text.strip():
+                    print(f"[AI] Answered by Gemini model={model}")
                     return response.text.strip()
             except Exception as e:
+                print(f"[AI] Gemini {model} attempt {attempt + 1} error: {e}")
                 err = str(e)
                 if "503" in err or "UNAVAILABLE" in err or "429" in err:
                     await asyncio.sleep(1.0 * (attempt + 1))
@@ -76,7 +82,12 @@ async def ask_gemini(prompt: str) -> str | None:
 
 
 async def ask_openai_compatible(
-    url: str, api_key: str, models: list[str], prompt: str, extra_headers: dict | None = None
+    name: str,
+    url: str,
+    api_key: str,
+    models: list[str],
+    prompt: str,
+    extra_headers: dict | None = None,
 ) -> str | None:
     if not api_key:
         return None
@@ -87,7 +98,7 @@ async def ask_openai_compatible(
     if extra_headers:
         headers.update(extra_headers)
 
-    async with httpx.AsyncClient(timeout=35.0) as http:
+    async with httpx.AsyncClient(timeout=25.0) as http:
         for model in models:
             payload = {
                 "model": model,
@@ -105,13 +116,16 @@ async def ask_openai_compatible(
                         if choices:
                             content = (choices[0].get("message") or {}).get("content")
                             if content and content.strip():
+                                print(f"[AI] Answered by {name} model={model}")
                                 return content.strip()
-                    elif resp.status_code in (429, 500, 502, 503, 504):
+                    else:
+                        print(f"[AI] {name} {model} status={resp.status_code}")
+                    if resp.status_code in (429, 500, 502, 503, 504):
                         await asyncio.sleep(1.0 * (attempt + 1))
                         continue
-                    else:
-                        break
-                except Exception:
+                    break
+                except Exception as e:
+                    print(f"[AI] {name} {model} error: {e}")
                     await asyncio.sleep(1.0)
                     continue
     return None
@@ -123,6 +137,7 @@ async def ask_any_ai(prompt: str) -> str:
         return reply
 
     reply = await ask_openai_compatible(
+        name="Groq",
         url="https://api.groq.com/openai/v1/chat/completions",
         api_key=GROQ_API_KEY,
         models=GROQ_MODELS,
@@ -132,6 +147,7 @@ async def ask_any_ai(prompt: str) -> str:
         return reply
 
     reply = await ask_openai_compatible(
+        name="OpenRouter",
         url="https://openrouter.ai/api/v1/chat/completions",
         api_key=OPENROUTER_API_KEY,
         models=OPENROUTER_MODELS,
@@ -158,6 +174,7 @@ async def telegram_webhook(request: Request):
 
     chat_id = message["chat"]["id"]
     text = message.get("text")
+    print(f"[WEBHOOK] chat_id={chat_id} text={text!r}")
 
     if not text:
         await send_telegram_message(chat_id, "Пока понимаю только текстовые сообщения.")
@@ -173,4 +190,4 @@ async def telegram_webhook(request: Request):
     reply = await ask_any_ai(text)
     await send_telegram_message(chat_id, reply)
     return {"ok": True}
-        
+    
